@@ -51,14 +51,15 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 | Tool | How to use it |
 |---|---|
 | `list_snapshots` | See published semester choices. `complete: false` indicates that browser-based semester discovery was unavailable. |
-| `find_courses` | Search by code or Czech/English name. Use `active`, `language`, `snapshot` and `next_cursor` to filter and paginate. |
-| `list_pages` | Supply an exact course code and optional title query. Results include breadcrumbs. `complete: false` indicates a bounded or interrupted crawl. |
-| `search_course_content` | Search for a word or phrase inside one course's HTML pages. Results include matching snippets and source URLs. Follow `next_cursor` for more matches. |
+| `find_courses` | Search courses (and the built-in `SZZ`/`SFE` state-exam portals) by code or Czech/English name. Use `active`, `language`, `snapshot` and `next_cursor` to filter and paginate. |
+| `list_pages` | Supply an exact course or `SZZ`/`SFE` code and optional title query. Results include breadcrumbs. `complete: false` indicates a bounded or interrupted crawl. |
+| `search_course_content` | Search for a word or phrase inside one course's or `SZZ`/`SFE`'s HTML pages. Results include matching snippets and source URLs. Follow `next_cursor` for more matches. |
 | `read_page` | Start with the course code, then follow a returned page URL in the same session and snapshot. Supply a heading or text offset for long pages. |
-| `get_attachment` | Supply the course code and a discovered attachment URL. For a PDF, request an inclusive one-based page range. Continue a partial page with both `next_page` and `next_offset`. |
+| `get_attachment` | Supply the course code and a discovered attachment URL. Extracts bounded text for PDFs (up to 30 pages / 16k chars per call, with `image_count`) and text/code/JSON files, or returns metadata for binary files. Continue with `next_page` and `next_offset`. |
+| `get_attachment_image` | Render a single page of a discovered PDF attachment as a JPEG image for visual inspection of diagrams, scans, or formulas (requires `pdftoppm` from `poppler-utils`). |
 | `auth_status` | Inspect configured mode, last authentication outcome and renewal permission. `untested` is normal until a protected read. |
 
-External sites are returned as links. PDF text extraction uses a bounded worker and reports image-only pages. Course content search scans up to 100 HTML pages with a 20-second crawl budget after loading the homepage. If `complete` is false, the result covers only the pages the crawl could read. To sign in for a protected subpage, open it directly with `read_page` and retry the search.
+External sites are returned as links. PDF text extraction uses a bounded worker and reports both `has_text` and `image_count`; use `get_attachment_image` when a slide or page relies on diagrams or scans. Course content search scans up to 100 HTML pages with a 20-second crawl budget after loading the homepage and reuses cached page text within the session. If `complete` is false, the result covers only the pages the crawl could read. To sign in for a protected subpage, open it directly with `read_page` and retry the search.
 
 ## Development
 
@@ -69,7 +70,7 @@ External sites are returned as links. PDF text extraction uses a bounded worker 
 
 The offline tests use synthetic credentials and materials.
 
-To rerun the packaged stdio smoke test against FIT, run `FIT_COURSES_LIVE=1 .venv/bin/python -m pytest -q tests/test_live.py`. Add `FIT_COURSES_LIVE_ENV_FILE="$PWD/.env"` to test a protected read using the credentials or cookie configured there. This check uses BI-ML1.21, the B232 archive and, when enabled, BIE-BEK.21.
+To rerun the packaged stdio smoke test against FIT, run `FIT_COURSES_LIVE=1 .venv/bin/python -m pytest -q tests/test_live.py`. Add `FIT_COURSES_LIVE_ENV_FILE="$PWD/.env"` to test a protected read using the credentials or cookie configured there. This check uses BI-ML1.21, SZZ, the B232 archive and, when enabled, BIE-BEK.21.
 
 ## License
 

@@ -10,14 +10,16 @@ from pypdf import PdfWriter
 from fit_courses import auth as auth_module
 from fit_courses.auth import IDP, ORIGIN, Authentication, CoursesError
 from fit_courses.http import Document, Portal, within
-from fit_courses.materials import Materials, parse
+from fit_courses.materials import Materials, extract_heading_section, parse
 from fit_courses.pdf import extract
+from fit_courses.server import create_server
 
 ROOT = ORIGIN + "/BI-DEMO/@B232/"
 
 
 def test_course_boundaries():
     assert within(ROOT + "lecture/a.html", ROOT)
+    assert within(ROOT.rstrip("/"), ROOT)
     for url in (
         ORIGIN + "/BI-DEMO/",
         ROOT + "%2e%2e/file",
@@ -160,15 +162,16 @@ async def test_redirect_status_limits_and_cookie_scope():
 
 def test_pdf_range_and_scan():
     writer = PdfWriter()
-    for _ in range(12):
+    for _ in range(35):
         writer.add_blank_page(width=100, height=100)
     buf = io.BytesIO()
     writer.write(buf)
     data = buf.getvalue()
-    result = extract(data, 1, 12, 0)
-    assert len(result["pages"]) == 10 and result["next_page"] == 11
+    result = extract(data, 1, 35, 0)
+    assert len(result["pages"]) == 30 and result["next_page"] == 31
     assert result["pages"][0]["has_text"] is False
-    assert extract(data, 13, 13, 0)["error"].startswith("INVALID_RANGE")
+    assert result["pages"][0]["image_count"] == 0
+    assert extract(data, 36, 36, 0)["error"].startswith("INVALID_RANGE")
 
 
 @pytest.mark.asyncio
@@ -267,3 +270,183 @@ async def test_course_search_finds_page_text_after_inaccessible_links(monkeypatc
         assert "Počítačová grafika" in page["text"]
         with pytest.raises(CoursesError, match="INVALID_QUERY"):
             await site.search_content("BI-DEMO", "B232", " ", 0, context())
+
+
+def test_heading_extraction_ignores_code_block_comments():
+    md = (
+        "# Top\n\n## Setup\n\n```python\n# not a heading\nx = 1\n```\n\n"
+        "Still inside setup.\n\n## Next\n\nDone.\n"
+    )
+    section = extract_heading_section(md, "Setup")
+    assert section is not None
+    assert "# not a heading" in section
+    assert "Still inside setup." in section
+    assert "## Next" not in section
+
+
+@pytest.mark.asyncio
+async def test_szz_portal_entries_in_all_catalogue():
+    portal = SimpleNamespace(
+        auth=Authentication({}),
+        fetch=AsyncMock(
+            return_value=Document(
+                ORIGIN + "/data/courses-all.json",
+                b'{"semester": "B261", "courses": {"BI-X": {"nameCs": "Test", "homepage": "https://courses.fit.cvut.cz/BI-X/"}}}',
+                "application/json",
+                120,
+            )
+        ),
+    )
+    site = Materials(portal)
+    found = await site.find("SZZ", "all", None, None, 0)
+    assert found["results"][0]["code"] == "SZZ"
+    assert found["results"][0]["homepage"] == ORIGIN + "/SZZ/"
+    assert await site.home("all", "SFE") == ORIGIN + "/SFE/"
+
+
+@pytest.mark.asyncio
+async def test_protected_url_skips_redundant_anonymous_fetch_while_public_stays_anonymous():
+    auth = Authentication({"COURSES_OAUTH_ACCESS_TOKEN": "fixture"})
+    portal = Portal(auth)
+    await portal.client.aclose()
+    seen = []
+
+    def respond(request):
+        cookie = request.headers.get("cookie")
+        seen.append((request.method, request.url.path, bool(cookie)))
+        if request.url.path.endswith("/public.html"):
+            return httpx.Response(200, text="public")
+        if not cookie:
+            return httpx.Response(303, headers={"location": IDP + "/login.html"})
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        await portal.fetch(ROOT + "a.html", ROOT, context(), method="HEAD")
+        await portal.fetch(ROOT + "a.html", ROOT, context(), method="GET")
+        await portal.fetch(ROOT + "public.html", ROOT, context(), method="GET")
+    # First fetch tried anonymous then cookie; second fetch of same URL went straight with cookie;
+    # sibling public URL still went anonymously without leaking the cookie.
+    assert seen == [
+        ("HEAD", "/BI-DEMO/@B232/a.html", False),
+        ("HEAD", "/BI-DEMO/@B232/a.html", True),
+        ("GET", "/BI-DEMO/@B232/a.html", True),
+        ("GET", "/BI-DEMO/@B232/public.html", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_pagination_reuses_crawl_cache():
+    calls = 0
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<main><h1>Intro</h1><p>Security topic</p></main>",
+        )
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        site = Materials(portal)
+        site.home = AsyncMock(return_value=ROOT)
+        r1 = await site.search_content("BI-DEMO", "B232", "security", 0, context())
+        r2 = await site.search_content("BI-DEMO", "B232", "intro", 0, context())
+        assert len(r1["results"]) == 1 and len(r2["results"]) == 1
+        assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_attachment_pdf_cache_text_file_and_image_render():
+    writer = PdfWriter()
+    for _ in range(3):
+        writer.add_blank_page(width=200, height=150)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    pdf_bytes = pdf_buf.getvalue()
+    json_bytes = b'{"news": ["exam on monday"]}'
+    bin_bytes = b"\x89PNG\r\n\x1a\n\x00\x00"
+    pdf_fetches = 0
+
+    def respond(request):
+        nonlocal pdf_fetches
+        path = request.url.path
+        if path.endswith("/slides.pdf"):
+            pdf_fetches += 1
+            return httpx.Response(
+                200, headers={"Content-Type": "application/pdf"}, content=pdf_bytes
+            )
+        if path.endswith("/news.json"):
+            if request.method == "HEAD":
+                return httpx.Response(
+                    200,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(json_bytes)),
+                    },
+                )
+            return httpx.Response(
+                200, headers={"Content-Type": "application/json"}, content=json_bytes
+            )
+        if path.endswith("/archive.zip"):
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Length": str(len(bin_bytes)),
+                },
+            )
+        return httpx.Response(404)
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        site = Materials(portal)
+        site.home = AsyncMock(return_value=ROOT)
+        site.refs[ROOT] = {
+            ROOT + "slides.pdf": "attachment",
+            ROOT + "news.json": "attachment",
+            ROOT + "archive.zip": "attachment",
+        }
+        # Two paginated PDF calls + image render should fetch the PDF only ONCE.
+        p1 = await site.attachment("BI-DEMO", "B232", ROOT + "slides.pdf", 1, 1, 0, context())
+        p2 = await site.attachment("BI-DEMO", "B232", ROOT + "slides.pdf", 2, 3, 0, context())
+        assert p1["total_pages"] == 3 and len(p2["pages"]) == 2
+        assert p1["pages"][0]["image_count"] == 0
+        meta, jpeg = await site.attachment_image(
+            "BI-DEMO", "B232", ROOT + "slides.pdf", 2, 100, context()
+        )
+        assert meta["page"] == 2 and meta["total_pages"] == 3
+        assert jpeg.startswith(b"\xff\xd8")
+        assert pdf_fetches == 1
+
+        # Text/JSON attachment returns bounded text content.
+        js = await site.attachment("BI-DEMO", "B232", ROOT + "news.json", 1, None, 0, context())
+        assert '"exam on monday"' in js["text"] and js["next_offset"] is None
+
+        # Binary non-PDF attachment returns metadata only (no text key).
+        zp = await site.attachment("BI-DEMO", "B232", ROOT + "archive.zip", 1, None, 0, context())
+        assert "text" not in zp and zp["media_type"] == "application/zip"
+
+        # Out-of-range page for image render fails cleanly.
+        with pytest.raises(CoursesError, match="INVALID_RANGE"):
+            await site.attachment_image(
+                "BI-DEMO", "B232", ROOT + "slides.pdf", 9, 100, context()
+            )
+
+
+@pytest.mark.asyncio
+async def test_server_exposes_read_only_tool_annotations():
+    server = create_server({})
+    tools = await server.list_tools()
+    by_name = {t.name: t for t in tools}
+    assert "get_attachment_image" in by_name
+    for tool in tools:
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint is True
+        assert tool.annotations.destructiveHint is False

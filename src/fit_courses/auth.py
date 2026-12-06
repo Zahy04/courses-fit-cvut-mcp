@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.async_api import Error as BrowserError
@@ -29,25 +30,37 @@ def display_available():
     )
 
 
-def chrome_options(visible=False):
+def chrome_options(visible=False, driver=None):
+    executable = None
+    if driver is not None:
+        bundled = getattr(driver.chromium, "executable_path", None)
+        if not bundled or not Path(bundled).is_file():
+            executable = shutil.which("google-chrome") or shutil.which("chromium")
+    else:
+        executable = shutil.which("google-chrome") or shutil.which("chromium")
     return {
         "headless": not visible,
-        "executable_path": shutil.which("google-chrome") or shutil.which("chromium"),
+        "executable_path": executable,
     }
 
 
 async def semesters():
     async with async_playwright() as driver:
-        browser = await driver.chromium.launch(**chrome_options())
-        page = await browser.new_page()
-        await page.goto(ORIGIN, wait_until="domcontentloaded")
-        await page.locator('option[value^="B"]').first.wait_for(
-            state="attached", timeout=10000
-        )
-        values = await page.locator("select option").evaluate_all(
-            "opts => opts.map(o => o.value)"
-        )
-        return sorted({v for v in values if re.fullmatch(r"B\d{3}", v)}, reverse=True)
+        browser = await driver.chromium.launch(**chrome_options(driver=driver))
+        try:
+            page = await browser.new_page()
+            await page.goto(ORIGIN, wait_until="domcontentloaded")
+            await page.locator('option[value^="B"]').first.wait_for(
+                state="attached", timeout=10000
+            )
+            values = await page.locator("select option").evaluate_all(
+                "opts => opts.map(o => o.value)"
+            )
+            return sorted(
+                {v for v in values if re.fullmatch(r"B\d{3}", v)}, reverse=True
+            )
+        finally:
+            await browser.close()
 
 
 async def browser_login(username, password):
@@ -58,37 +71,45 @@ async def browser_login(username, password):
         )
     try:
         async with async_playwright() as driver:
-            browser = await driver.chromium.launch(**chrome_options(visible))
-            page = await browser.new_page(locale="cs-CZ")
-            await page.goto(ORIGIN, wait_until="domcontentloaded")
-            await page.get_by_role(
-                "button", name=re.compile(r"přihla|sign in|log in", re.IGNORECASE)
-            ).first.click(timeout=15000)
-            await page.wait_for_url(IDP + "/login.html*", timeout=15000)
-            if username:
-                form = page.locator("form").filter(
-                    has=page.locator('input[name="j_password"]')
-                )
-                safe = await form.evaluate("""f => location.origin === 'https://auth.fit.cvut.cz'
-                    && new URL(f.action).origin === location.origin && f.method === 'post'""")
-                if not safe:
-                    raise CoursesError("AUTH_FAILED: Unrecognized FIT login form.")
-                await form.locator("[name=j_username]").fill(username)
-                await form.locator("[name=j_password]").fill(password)
-                await form.locator("button[type=submit]").click()
-                if urlsplit(page.url).path == "/login.html" and await form.count():
-                    raise CoursesError(
-                        "AUTH_FAILED: FIT still shows the login form. Check your credentials."
-                    )
-            await page.wait_for_url(
-                ORIGIN + "/**", timeout=120000 if visible else 15000
+            browser = await driver.chromium.launch(
+                **chrome_options(visible, driver=driver)
             )
-            for cookie in await page.context.cookies(ORIGIN):
-                if (
-                    cookie["name"] == COOKIE
-                    and cookie["domain"] == "courses.fit.cvut.cz"
-                ):
-                    return cookie["value"]
+            try:
+                page = await browser.new_page(locale="cs-CZ")
+                await page.goto(ORIGIN, wait_until="domcontentloaded")
+                await page.get_by_role(
+                    "button", name=re.compile(r"přihla|sign in|log in", re.IGNORECASE)
+                ).first.click(timeout=15000)
+                await page.wait_for_url(IDP + "/login.html*", timeout=15000)
+                if username:
+                    form = page.locator("form").filter(
+                        has=page.locator('input[name="j_password"]')
+                    )
+                    safe = await form.evaluate("""f => location.origin === 'https://auth.fit.cvut.cz'
+                        && new URL(f.action).origin === location.origin && f.method === 'post'""")
+                    if not safe:
+                        raise CoursesError("AUTH_FAILED: Unrecognized FIT login form.")
+                    await form.locator("[name=j_username]").fill(username)
+                    await form.locator("[name=j_password]").fill(password)
+                    async with page.expect_navigation(
+                        wait_until="domcontentloaded", timeout=15000
+                    ):
+                        await form.locator("button[type=submit]").click()
+                    if urlsplit(page.url).path == "/login.html" and await form.count():
+                        raise CoursesError(
+                            "AUTH_FAILED: FIT still shows the login form. Check your credentials."
+                        )
+                await page.wait_for_url(
+                    ORIGIN + "/**", timeout=120000 if visible else 15000
+                )
+                for cookie in await page.context.cookies(ORIGIN):
+                    if (
+                        cookie["name"] == COOKIE
+                        and cookie["domain"] == "courses.fit.cvut.cz"
+                    ):
+                        return cookie["value"]
+            finally:
+                await browser.close()
     except BrowserError:
         raise CoursesError(
             "AUTH_FAILED: FIT sign-in did not finish. Check browser installation, credentials or MFA, or supply a fresh cookie."
@@ -113,13 +134,20 @@ async def ask_renewal(ctx):
     if display_available():
         try:
             async with async_playwright() as driver:
-                browser = await driver.chromium.launch(**chrome_options(visible=True))
-                page = await browser.new_page()
-                await page.set_content(f"""<title>FIT Courses sign-in</title><h1>Renew your Courses cookie?</h1>
-                    <p>{message}</p><button onclick="window.choice='yes'">Allow for this session</button>
-                    <button onclick="window.choice='no'">Decline</button>""")
-                decision = await page.wait_for_function("window.choice", timeout=120000)
-                return await decision.json_value() == "yes"
+                browser = await driver.chromium.launch(
+                    **chrome_options(visible=True, driver=driver)
+                )
+                try:
+                    page = await browser.new_page()
+                    await page.set_content(f"""<title>FIT Courses sign-in</title><h1>Renew your Courses cookie?</h1>
+                        <p>{message}</p><button onclick="window.choice='yes'">Allow for this session</button>
+                        <button onclick="window.choice='no'">Decline</button>""")
+                    decision = await page.wait_for_function(
+                        "window.choice", timeout=120000
+                    )
+                    return await decision.json_value() == "yes"
+                finally:
+                    await browser.close()
         except BrowserError:
             return False
     raise CoursesError(

@@ -1,8 +1,58 @@
-"""Extract a bounded page range in a disposable subprocess."""
+"""Extract a bounded page range or inspect page metadata in a disposable subprocess."""
 
 import io
 import json
 import sys
+
+MAX_PAGES_PER_CALL = 30
+TEXT_BUDGET = 16000
+
+
+def _resolve(obj):
+    return obj.get_object() if hasattr(obj, "get_object") else obj
+
+
+def count_images(page, *, max_depth=4):
+    """Count image XObjects on a page without decoding image pixel streams."""
+    seen = set()
+
+    def walk(container, depth):
+        if depth > max_depth or not isinstance(container, dict):
+            return 0
+        resources = _resolve(container.get("/Resources"))
+        if not isinstance(resources, dict):
+            return 0
+        xobjects = _resolve(resources.get("/XObject"))
+        if not isinstance(xobjects, dict):
+            return 0
+        total = 0
+        for raw in xobjects.values():
+            ref = getattr(raw, "idnum", None)
+            if ref is not None:
+                if ref in seen:
+                    continue
+                seen.add(ref)
+            obj = _resolve(raw)
+            if not isinstance(obj, dict):
+                continue
+            subtype = obj.get("/Subtype")
+            if subtype == "/Image":
+                total += 1
+            elif subtype == "/Form":
+                total += walk(obj, depth + 1)
+        return total
+
+    try:
+        return walk(page, 0)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 0
+
+
+def page_label(labels, number):
+    try:
+        return str(labels[number - 1])
+    except (IndexError, TypeError):
+        return str(number)
 
 
 def extract(data, start, end, offset):
@@ -10,22 +60,28 @@ def extract(data, start, end, offset):
 
     reader = PdfReader(io.BytesIO(data))
     count = len(reader.pages)
-    if not 1 <= start <= count or end < start:
+    if count < 1 or not 1 <= start <= count or end < start:
         return {"error": "INVALID_RANGE: Page range is outside this PDF."}
     rows = []
-    budget = 16000
-    labels = reader.page_labels
-    for number in range(start, min(end, count, start + 9) + 1):
-        text = reader.pages[number - 1].extract_text() or ""
+    budget = TEXT_BUDGET
+    try:
+        labels = reader.page_labels
+    except (AttributeError, KeyError, TypeError, ValueError):
+        labels = []
+    last_target = min(end, count, start + MAX_PAGES_PER_CALL - 1)
+    for number in range(start, last_target + 1):
+        page_obj = reader.pages[number - 1]
+        text = page_obj.extract_text() or ""
         if offset > len(text):
             return {"error": "INVALID_RANGE: Offset is outside the selected PDF page."}
         piece = text[offset : offset + budget]
         rows.append(
             {
                 "page": number,
-                "label": labels[number - 1],
+                "label": page_label(labels, number),
                 "text": piece,
                 "has_text": bool(text.strip()),
+                "image_count": count_images(page_obj),
             }
         )
         budget -= len(piece)
@@ -48,10 +104,45 @@ def extract(data, start, end, offset):
     }
 
 
-if __name__ == "__main__":
-    import resource
+def page_info(data, number):
+    from pypdf import PdfReader
 
-    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2,) * 2)
-    resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
-    result = extract(sys.stdin.buffer.read(), *map(int, sys.argv[1:]))
+    reader = PdfReader(io.BytesIO(data))
+    count = len(reader.pages)
+    if count < 1 or not 1 <= number <= count:
+        return {"error": "INVALID_RANGE: Page number is outside this PDF."}
+    try:
+        labels = reader.page_labels
+    except (AttributeError, KeyError, TypeError, ValueError):
+        labels = []
+    return {
+        "page": number,
+        "label": page_label(labels, number),
+        "total_pages": count,
+    }
+
+
+def apply_limits():
+    try:
+        import resource
+    except ImportError:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
+    except (ValueError, OSError):
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2,) * 2)
+        except (ValueError, OSError):
+            pass
+
+
+if __name__ == "__main__":
+    apply_limits()
+    raw = sys.stdin.buffer.read()
+    if len(sys.argv) == 3 and sys.argv[1] == "info":
+        result = page_info(raw, int(sys.argv[2]))
+    else:
+        result = extract(raw, *map(int, sys.argv[1:]))
     print(json.dumps(result))

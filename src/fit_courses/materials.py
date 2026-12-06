@@ -3,10 +3,11 @@ import json
 import mimetypes
 import posixpath
 import re
+import shutil
 import sys
 import time
 import unicodedata
-from collections import deque
+from collections import OrderedDict, deque
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -15,6 +16,94 @@ from playwright.async_api import Error as BrowserError
 
 from .auth import ORIGIN, CoursesError, semesters
 from .http import MAX_FILE, local, within
+from .pdf import MAX_PAGES_PER_CALL, apply_limits
+
+MAX_TEXT_FILE = 1 * 1024**2
+MAX_ATTACHMENT_CACHE = 32 * 1024**2
+MAX_RENDER_BYTES = 5 * 1024**2
+
+PORTAL_SITES = {
+    "SZZ": {
+        "nameCs": "Státní závěrečné zkoušky",
+        "nameEn": "State Final Examinations (Czech)",
+        "classesLang": "cs",
+        "department": None,
+        "season": None,
+        "programmeType": None,
+        "active": True,
+        "homepage": f"{ORIGIN}/SZZ/",
+    },
+    "SFE": {
+        "nameCs": "Státní závěrečné zkoušky (anglicky)",
+        "nameEn": "State Final Examinations",
+        "classesLang": "en",
+        "department": None,
+        "season": None,
+        "programmeType": None,
+        "active": True,
+        "homepage": f"{ORIGIN}/SFE/",
+    },
+}
+
+TEXT_MEDIA_TYPES = {
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/x-sh",
+    "application/x-yaml",
+    "application/toml",
+    "application/sql",
+}
+
+TEXT_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".rst",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".xml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".py",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hpp",
+    ".java",
+    ".js",
+    ".ts",
+    ".jsx",
+    ".tsx",
+    ".go",
+    ".rs",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".sql",
+    ".mk",
+    ".cmake",
+    ".tex",
+    ".bib",
+    ".r",
+    ".m",
+    ".pl",
+    ".rb",
+    ".php",
+    ".css",
+    ".scss",
+    ".log",
+    ".diff",
+    ".patch",
+}
 
 
 def fold(text):
@@ -34,13 +123,13 @@ def batch(rows, cursor, limit):
     }
 
 
-def matching_snippet(main, needle):
-    text = " ".join(main.get_text(" ", strip=True).split())
+def snippet_from_text(text, needle):
     match = fold(text).find(needle)
     if match < 0:
         return None
     # Case folding can expand characters, so locate the match in the original text.
     position = 0
+    index = 0
     for index, char in enumerate(text):
         position += len(fold(char))
         if position > match:
@@ -50,11 +139,63 @@ def matching_snippet(main, needle):
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
+def matching_snippet(main, needle):
+    text = " ".join(main.get_text(" ", strip=True).split())
+    return snippet_from_text(text, needle)
+
+
+def extract_heading_section(text, heading):
+    """Extract a Markdown heading section while ignoring # comments inside fenced code blocks."""
+    lines = text.splitlines(keepends=True)
+    target = fold(heading)
+    in_fence = None
+    start_idx = None
+    start_level = None
+    end_idx = len(lines)
+
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence:
+            marker = fence.group(1)
+            if in_fence is None:
+                in_fence = (marker[0], len(marker))
+            elif marker[0] == in_fence[0] and len(marker) >= in_fence[1]:
+                in_fence = None
+            continue
+        if in_fence is not None:
+            continue
+        m = re.match(r"^(#{1,6}) (.+)$", line.rstrip("\r\n"))
+        if not m:
+            continue
+        level = len(m.group(1))
+        if start_idx is None:
+            if fold(m.group(2).strip()) == target:
+                start_idx = idx
+                start_level = level
+        elif level <= start_level:
+            end_idx = idx
+            break
+
+    if start_idx is None:
+        return None
+    return "".join(lines[start_idx:end_idx]).rstrip()
+
+
 def link_kind(url, root):
     if not within(url, root):
         return "link"
     ext = posixpath.splitext(urlsplit(url).path)[1].lower()
     return "page" if ext in ("", ".html", ".htm", ".xhtml") else "attachment"
+
+
+def is_text_attachment(url, media_type):
+    ext = posixpath.splitext(urlsplit(url).path)[1].lower()
+    if media_type and (
+        media_type.startswith("text/") or media_type in TEXT_MEDIA_TYPES
+    ):
+        return True
+    return ext in TEXT_EXTENSIONS
 
 
 def parse(doc, root):
@@ -141,13 +282,49 @@ class Materials:
         self.archives = None
         self.refs = {}
         self.indexes = {}
+        self.page_cache = {}
+        self.attachments = OrderedDict()
+        self.attachments_bytes = 0
         self.generation = 0
+
+    def clear_session_caches(self):
+        self.refs.clear()
+        self.indexes.clear()
+        self.page_cache.clear()
+        self.attachments.clear()
+        self.attachments_bytes = 0
 
     def sync_identity(self):
         if self.portal.auth.generation != self.generation:
-            self.refs.clear()
-            self.indexes.clear()
+            self.clear_session_caches()
             self.generation = self.portal.auth.generation
+
+    def _get_cached_attachment(self, root, target):
+        key = (root, target)
+        entry = self.attachments.get(key)
+        if not entry:
+            return None
+        expires, doc = entry
+        if time.monotonic() >= expires:
+            self.attachments.pop(key, None)
+            self.attachments_bytes -= len(doc.content)
+            return None
+        self.attachments.move_to_end(key)
+        return doc
+
+    def _put_cached_attachment(self, root, target, doc):
+        size = len(doc.content)
+        if size > MAX_ATTACHMENT_CACHE:
+            return
+        key = (root, target)
+        if key in self.attachments:
+            _, old = self.attachments.pop(key)
+            self.attachments_bytes -= len(old.content)
+        while self.attachments and self.attachments_bytes + size > MAX_ATTACHMENT_CACHE:
+            _, (_, evicted) = self.attachments.popitem(last=False)
+            self.attachments_bytes -= len(evicted.content)
+        self.attachments[key] = (time.monotonic() + 300, doc)
+        self.attachments_bytes += size
 
     async def catalogue(self, snapshot):
         if snapshot != "all" and not re.fullmatch(r"B\d{3}", snapshot):
@@ -165,6 +342,11 @@ class Materials:
             raise CoursesError(
                 "CATALOGUE_ERROR: Courses returned an unfamiliar catalogue."
             ) from None
+        if snapshot == "all":
+            courses = dict(data["courses"])
+            for code, info in PORTAL_SITES.items():
+                courses.setdefault(code, info)
+            data = dict(data, courses=courses)
         self.catalogues[snapshot] = time.monotonic() + 300, data
         return data
 
@@ -259,7 +441,7 @@ class Materials:
                 refs[urldefrag(row["url"]).url] = row["kind"]
         return title, nav, links, main, doc.url
 
-    async def crawl(self, root, first_page, ctx, *, seconds, needle=None):
+    async def crawl(self, root, first_page, ctx, *, seconds):
         title, nav, links, main, source = first_page
         rows = {
             source: {
@@ -272,7 +454,7 @@ class Materials:
         queue = deque()
         discovered = {root, source}
         fetched = {source}
-        matches = []
+        page_texts = [(title, source, " ".join(main.get_text(" ", strip=True).split()))]
 
         def enqueue(links, parents):
             for link in links:
@@ -286,12 +468,7 @@ class Materials:
                     )
                     queue.append(url)
 
-        def match(title, main, source):
-            if needle is not None and (snippet := matching_snippet(main, needle)):
-                matches.append({"title": title, "url": source, "snippet": snippet})
-
         deadline = time.monotonic() + seconds
-        match(title, main, source)
         enqueue(nav, [])
         enqueue(links, [title])
         partial = False
@@ -323,20 +500,28 @@ class Materials:
             if url != source:
                 rows.pop(url)
                 rows[source] = dict(row, url=source)
-            match(title, main, source)
+            page_texts.append(
+                (title, source, " ".join(main.get_text(" ", strip=True).split()))
+            )
             enqueue(nav, [])
             enqueue(links, row["breadcrumb"])
 
-        return list(rows.values()), matches, not (partial or queue)
+        return list(rows.values()), page_texts, not (partial or queue)
 
     async def pages(self, code, snapshot, query, cursor, ctx):
         root = await self.home(snapshot, code)
-        first_page = await self.load(root, root, ctx)
+        self.sync_identity()
         cache = self.indexes.get(root)
         if not cache or time.monotonic() >= cache[0]:
-            rows, _, complete = await self.crawl(root, first_page, ctx, seconds=8)
-            cache = time.monotonic() + 120, rows, complete
+            first_page = await self.load(root, root, ctx)
+            rows, page_texts, complete = await self.crawl(
+                root, first_page, ctx, seconds=8
+            )
+            expires = time.monotonic() + 120
+            cache = expires, rows, complete
             self.indexes[root] = cache
+            if complete:
+                self.page_cache[root] = (expires, page_texts, True)
         needle = fold(query)
         matches = [row for row in cache[1] if needle in fold(row["title"])]
         return {"source": root, "complete": cache[2], **batch(matches, cursor, 50)}
@@ -348,10 +533,22 @@ class Materials:
                 "INVALID_QUERY: Supply a keyword or phrase to search for."
             )
         root = await self.home(snapshot, code)
-        first_page = await self.load(root, root, ctx)
-        _, matches, complete = await self.crawl(
-            root, first_page, ctx, seconds=20, needle=needle
-        )
+        self.sync_identity()
+        cached = self.page_cache.get(root)
+        if cached and time.monotonic() < cached[0]:
+            _, page_texts, complete = cached
+        else:
+            first_page = await self.load(root, root, ctx)
+            rows, page_texts, complete = await self.crawl(
+                root, first_page, ctx, seconds=20
+            )
+            expires = time.monotonic() + 120
+            self.page_cache[root] = (expires, page_texts, complete)
+            self.indexes[root] = (expires, rows, complete)
+        matches = []
+        for title, source, text in page_texts:
+            if snippet := snippet_from_text(text, needle):
+                matches.append({"title": title, "url": source, "snippet": snippet})
         return {"source": root, "complete": complete, **batch(matches, cursor, 20)}
 
     async def reference(self, snapshot, code, url, kind):
@@ -375,23 +572,12 @@ class Materials:
             node = main.find(id=heading)
             if node and node.name in {f"h{i}" for i in range(1, 7)}:
                 heading = node.get_text(" ", strip=True)
-            match = next(
-                (
-                    m
-                    for m in re.finditer(r"^(#{1,6}) (.+)$", text, re.MULTILINE)
-                    if fold(m[2].strip()) == fold(heading)
-                ),
-                None,
-            )
-            if not match:
+            section = extract_heading_section(text, heading)
+            if section is None:
                 raise CoursesError(
                     "UNKNOWN_HEADING: Read the page without a fragment to see available headings."
                 )
-            rest = text[match.end() :]
-            stop = re.search(r"^#{1," + str(len(match[1])) + r"} ", rest, re.MULTILINE)
-            text = text[
-                match.start() : match.end() + (stop.start() if stop else len(rest))
-            ]
+            text = section
         if offset < 0 or offset > len(text):
             raise CoursesError("INVALID_OFFSET: Offset is outside the page.")
         return {
@@ -399,58 +585,156 @@ class Materials:
             "title": title,
             "text": text[offset : offset + 16000],
             "next_offset": offset + 16000 if offset + 16000 < len(text) else None,
-            "links": links,
-            "navigation": nav,
+            "links": links if offset == 0 else [],
+            "navigation": nav if offset == 0 else [],
         }
+
+    async def _run_pdf_worker(self, content, *args):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "fit_courses.pdf",
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(20):
+                out, _ = await proc.communicate(content)
+        except TimeoutError:
+            raise CoursesError("PDF_ERROR: PDF extraction timed out.") from None
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode:
+            raise CoursesError(
+                "PDF_ERROR: Unable to extract this PDF within the worker limits."
+            )
+        extracted = json.loads(out)
+        if "error" in extracted:
+            raise CoursesError(extracted["error"])
+        return extracted
+
+    async def _fetch_attachment_doc(self, root, target, ctx, *, force_full=False):
+        self.sync_identity()
+        cached = self._get_cached_attachment(root, target)
+        if cached is not None:
+            return cached
+        is_pdf_path = urlsplit(target).path.lower().endswith(".pdf")
+        if is_pdf_path or force_full:
+            doc = await self.portal.fetch(target, root, ctx, limit=MAX_FILE)
+            self.sync_identity()
+            self._put_cached_attachment(root, target, doc)
+            return doc
+        doc = await self.portal.fetch(target, root, ctx, method="HEAD")
+        self.sync_identity()
+        if doc.media_type == "application/pdf":
+            doc = await self.portal.fetch(target, root, ctx, limit=MAX_FILE)
+            self.sync_identity()
+            self._put_cached_attachment(root, target, doc)
+            return doc
+        if is_text_attachment(doc.url, doc.media_type) and (
+            doc.size is None or doc.size <= MAX_TEXT_FILE
+        ):
+            doc = await self.portal.fetch(target, root, ctx, limit=MAX_TEXT_FILE)
+            self.sync_identity()
+            self._put_cached_attachment(root, target, doc)
+            return doc
+        return doc
 
     async def attachment(self, code, snapshot, url, start, end, offset, ctx):
         root, target = await self.reference(snapshot, code, url, "attachment")
-        if start < 1 or end is not None and end < start or offset < 0:
+        if start < 1 or (end is not None and end < start) or offset < 0:
             raise CoursesError(
                 "INVALID_RANGE: Use one-based page numbers and a nonnegative text offset."
             )
-        if urlsplit(target).path.lower().endswith(".pdf"):
-            doc = await self.portal.fetch(target, root, ctx, limit=MAX_FILE)
-        else:
-            doc = await self.portal.fetch(target, root, ctx, method="HEAD")
-            if doc.media_type == "application/pdf":
-                doc = await self.portal.fetch(target, root, ctx, limit=MAX_FILE)
+        doc = await self._fetch_attachment_doc(root, target, ctx)
         name = unquote(urlsplit(doc.url).path.split("/")[-1])
+        media_type = doc.media_type or mimetypes.guess_type(name)[0]
         result = {
             "source": doc.url,
             "filename": name,
-            "media_type": doc.media_type or mimetypes.guess_type(name)[0],
-            "bytes": doc.size,
+            "media_type": media_type,
+            "bytes": doc.size if doc.size is not None else len(doc.content) or None,
         }
         if doc.content.startswith(b"%PDF-"):
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "fit_courses.pdf",
+            extracted = await self._run_pdf_worker(
+                doc.content,
                 str(start),
-                str(end or start + 9),
+                str(end or start + MAX_PAGES_PER_CALL - 1),
                 str(offset),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
             )
-            try:
-                async with asyncio.timeout(20):
-                    out, _ = await proc.communicate(doc.content)
-            except TimeoutError:
-                raise CoursesError("PDF_ERROR: PDF extraction timed out.") from None
-            finally:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-            if proc.returncode:
-                raise CoursesError(
-                    "PDF_ERROR: Unable to extract this PDF within the worker limits."
-                )
-            extracted = json.loads(out)
-            if "error" in extracted:
-                raise CoursesError(extracted["error"])
             result.update(extracted)
         elif doc.media_type == "application/pdf" or name.lower().endswith(".pdf"):
             raise CoursesError("PDF_ERROR: Missing PDF header.")
+        elif (
+            doc.content
+            and is_text_attachment(doc.url, media_type)
+            and b"\x00" not in doc.content
+        ):
+            text = doc.content.decode("utf-8", errors="replace")
+            if offset > len(text):
+                raise CoursesError("INVALID_OFFSET: Offset is outside the file.")
+            result["text"] = text[offset : offset + 16000]
+            result["next_offset"] = (
+                offset + 16000 if offset + 16000 < len(text) else None
+            )
         return result
+
+    async def attachment_image(self, code, snapshot, url, page, dpi, ctx):
+        root, target = await self.reference(snapshot, code, url, "attachment")
+        if page < 1:
+            raise CoursesError("INVALID_RANGE: Use a one-based page number.")
+        if not 72 <= dpi <= 200:
+            raise CoursesError("INVALID_DPI: Use a DPI between 72 and 200.")
+        pdftoppm = shutil.which("pdftoppm")
+        if not pdftoppm:
+            raise CoursesError(
+                "RENDER_UNAVAILABLE: Install poppler-utils (pdftoppm) to render PDF page images."
+            )
+        doc = await self._fetch_attachment_doc(root, target, ctx, force_full=True)
+        if not doc.content.startswith(b"%PDF-"):
+            raise CoursesError("PDF_ERROR: The selected attachment is not a PDF.")
+        info = await self._run_pdf_worker(doc.content, "info", str(page))
+        proc = await asyncio.create_subprocess_exec(
+            pdftoppm,
+            "-jpeg",
+            "-r",
+            str(dpi),
+            "-f",
+            str(page),
+            "-l",
+            str(page),
+            "-singlefile",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            preexec_fn=apply_limits if sys.platform != "win32" else None,
+        )
+        try:
+            async with asyncio.timeout(20):
+                out, _ = await proc.communicate(doc.content)
+        except TimeoutError:
+            raise CoursesError("PDF_ERROR: PDF page rendering timed out.") from None
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode or not out.startswith(b"\xff\xd8"):
+            raise CoursesError("PDF_ERROR: Unable to render this PDF page.")
+        if len(out) > MAX_RENDER_BYTES:
+            raise CoursesError("TOO_LARGE: Rendered image exceeds size limit.")
+        name = unquote(urlsplit(doc.url).path.split("/")[-1])
+        meta = {
+            "source": doc.url,
+            "filename": name,
+            "page": info["page"],
+            "label": info["label"],
+            "total_pages": info["total_pages"],
+            "dpi": dpi,
+            "media_type": "image/jpeg",
+            "bytes": len(out),
+        }
+        return meta, out

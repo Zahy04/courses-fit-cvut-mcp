@@ -30,6 +30,7 @@ async def test_installed_server(tmp_path):
             "search_course_content",
             "read_page",
             "get_attachment",
+            "get_attachment_image",
             "auth_status",
         }
 
@@ -40,6 +41,32 @@ async def test_installed_server(tmp_path):
 
         courses = await call("find_courses", query="BI-ML1.21")
         assert courses["results"][0]["code"] == "BI-ML1.21"
+        szz = await call("find_courses", query="SZZ")
+        assert szz["results"][0]["code"] == "SZZ"
+        szz_docs = await call(
+            "read_page",
+            code="SZZ",
+            url=(await call("list_pages", code="SZZ", query="stažení"))["results"][0][
+                "url"
+            ],
+        )
+        pdf_url = next(
+            link["url"]
+            for link in szz_docs["links"]
+            if link["kind"] == "attachment" and link["url"].lower().endswith(".pdf")
+        )
+        pdf_res = await call(
+            "get_attachment", code="SZZ", url=pdf_url, start_page=1, end_page=1
+        )
+        assert pdf_res["pages"] and "image_count" in pdf_res["pages"][0]
+        img_res = await session.call_tool(
+            "get_attachment_image",
+            {"code": "SZZ", "url": pdf_url, "page": 1, "dpi": 100},
+        )
+        assert not img_res.isError
+        assert any(
+            c.type == "image" and c.mimeType == "image/jpeg" for c in img_res.content
+        )
         archive = await call("read_page", code="BI-3DT.1", snapshot="B232")
         assert "/@B232/" in archive["source"] and archive["text"]
         if env_file:

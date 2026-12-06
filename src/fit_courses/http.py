@@ -43,6 +43,8 @@ def within(url, root):
             return True
     else:
         prefix = urlsplit(urljoin(root, ".")).path
+        if root_path.endswith("/") and decoded == root_path.rstrip("/"):
+            return True
     return decoded.startswith(unquote(prefix)) and not any(
         s.startswith("@") for s in decoded[len(unquote(prefix)) :].split("/")
     )
@@ -66,6 +68,8 @@ class Portal:
         self.client = httpx.AsyncClient(timeout=15)
         self.slots = asyncio.Semaphore(2)
         self.retry_at = 0.0
+        self.protected_urls = set()
+        self._generation = 0
 
     def check_cooldown(self):
         remaining = math.ceil(self.retry_at - time.monotonic())
@@ -162,23 +166,37 @@ class Portal:
         allow_sign_in=True,
     ):
         try:
-            try:
-                return await self._fetch(url, root, None, method, limit)
-            except LoginNeeded:
-                if ctx is None:
-                    raise CoursesError("AUTH_REQUIRED: Expected public material.")
+            if self.auth.generation != self._generation:
+                self.protected_urls.clear()
+                self._generation = self.auth.generation
             generation = self.auth.generation
             token = self.auth.token
-            if token:
+            if url in self.protected_urls and token:
                 try:
                     doc = await self._fetch(url, root, token, method, limit)
                     self.auth.outcome = "verified"
                     return doc
                 except LoginNeeded:
                     pass
+            else:
+                try:
+                    return await self._fetch(url, root, None, method, limit)
+                except LoginNeeded:
+                    self.protected_urls.add(url)
+                    if ctx is None:
+                        raise CoursesError("AUTH_REQUIRED: Expected public material.")
+                if token:
+                    try:
+                        doc = await self._fetch(url, root, token, method, limit)
+                        self.auth.outcome = "verified"
+                        return doc
+                    except LoginNeeded:
+                        pass
             if not allow_sign_in:
                 raise CoursesError("AUTH_REQUIRED: Open this page directly to sign in.")
             await self.auth.sign_in(ctx, generation)
+            self._generation = self.auth.generation
+            self.protected_urls.add(url)
             try:
                 doc = await self._fetch(url, root, self.auth.token, method, limit)
                 self.auth.outcome = "verified"
