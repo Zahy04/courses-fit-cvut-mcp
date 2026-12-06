@@ -131,7 +131,7 @@ def create_server(config):
             yield
         finally:
             await portal.client.aclose()
-            auth.token = auth.username = auth.password = None
+            auth.token = auth.refresh_token = auth.username = auth.password = None
             portal.protected_urls.clear()
             materials.clear_session_caches()
 

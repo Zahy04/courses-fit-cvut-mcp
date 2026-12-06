@@ -194,7 +194,7 @@ class Portal:
                         pass
             if not allow_sign_in:
                 raise CoursesError("AUTH_REQUIRED: Open this page directly to sign in.")
-            await self.auth.sign_in(ctx, generation)
+            await self.auth.sign_in(ctx, generation, target_url=url)
             self._generation = self.auth.generation
             self.protected_urls.add(url)
             try:

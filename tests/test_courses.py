@@ -108,7 +108,7 @@ async def test_cookie_expiry_and_session_consent(monkeypatch, decision):
 async def test_failed_login_and_public_read(monkeypatch):
     auth = Authentication({"COURSES_USERNAME": "test", "COURSES_PASSWORD": "fixture"})
     login = AsyncMock(side_effect=CoursesError("AUTH_FAILED: fixture"))
-    monkeypatch.setattr(auth_module, "browser_login", login)
+    monkeypatch.setattr(auth_module, "http_login", login)
     for _ in range(2):
         with pytest.raises(CoursesError, match="AUTH_FAILED"):
             await auth.sign_in(context(), 0)
@@ -450,3 +450,289 @@ async def test_server_exposes_read_only_tool_annotations():
         assert tool.annotations is not None
         assert tool.annotations.readOnlyHint is True
         assert tool.annotations.destructiveHint is False
+
+
+@pytest.mark.asyncio
+async def test_http_semester_discovery_bundle_and_head_gap_fill():
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, str(request.url)))
+        path = request.url.path
+        if path == "/":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text=(
+                    '<script src="./assets/index-abc.js"></script>'
+                    '<script src="https://evil.example/evil.js"></script>'
+                ),
+            )
+        if path == "/assets/index-abc.js":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/javascript"},
+                text="const s=[`B222`,`B231`,`B232`];",
+            )
+        if request.method == "HEAD" and path == "/data/courses-B241.json":
+            return httpx.Response(200, headers={"Content-Type": "application/json"})
+        if request.method == "HEAD" and path == "/data/courses-B242.json":
+            return httpx.Response(200, headers={"Content-Type": "text/html"})
+        if request.method == "HEAD" and path == "/data/courses-B251.json":
+            return httpx.Response(200, headers={"Content-Type": "application/json"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        found = await auth_module.http_semesters("B251", client=client)
+    assert found == ["B251", "B241", "B232", "B231", "B222"]
+    assert all("evil.example" not in url for _, url in seen)
+
+
+@pytest.mark.asyncio
+async def test_semesters_falls_back_to_optional_browser_or_incomplete(monkeypatch):
+    monkeypatch.setattr(
+        auth_module,
+        "http_semesters",
+        AsyncMock(side_effect=CoursesError("SNAPSHOTS_UNAVAILABLE: down")),
+    )
+    monkeypatch.setattr(
+        auth_module, "browser_semesters", AsyncMock(return_value=["B232", "B231"])
+    )
+    assert await auth_module.semesters("B232") == ["B232", "B231"]
+
+    monkeypatch.setattr(
+        auth_module,
+        "browser_semesters",
+        AsyncMock(side_effect=auth_module.BrowserUnavailable("missing")),
+    )
+    portal = SimpleNamespace(
+        auth=Authentication({}),
+        client=None,
+        fetch=AsyncMock(
+            return_value=Document(
+                ORIGIN + "/data/courses-all.json",
+                b'{"semester": "B261", "courses": {}}',
+                "application/json",
+                40,
+            )
+        ),
+    )
+    site = Materials(portal)
+    snap = await site.snapshots()
+    assert snap == {
+        "default": "all",
+        "current_semester": "B261",
+        "archives": [],
+        "complete": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_http_login_success_and_cookie_isolation():
+    def respond(request):
+        host = request.url.host
+        path = request.url.path
+        cookie = request.headers.get("cookie", "")
+        if host == "courses.fit.cvut.cz":
+            assert "JSESSIONID" not in cookie
+            if request.method == "POST" and path == "/_oauth/login":
+                return httpx.Response(
+                    303,
+                    headers={
+                        "Location": f"{IDP}/oauth/authorize?client_id=c&state=st1",
+                        "Set-Cookie": "oauth_state=st1; Path=/; Secure",
+                    },
+                )
+            if request.method == "GET" and path == "/_oauth/callback":
+                assert "oauth_state=st1" in cookie
+                return httpx.Response(
+                    303,
+                    headers=[
+                        ("Location", ORIGIN + "/"),
+                        (
+                            "Set-Cookie",
+                            "oauth_access_token=acc-123; Domain=courses.fit.cvut.cz; Path=/; Secure",
+                        ),
+                        (
+                            "Set-Cookie",
+                            "oauth_refresh_token=ref-456; Domain=courses.fit.cvut.cz; Path=/; Secure",
+                        ),
+                    ],
+                )
+            if request.method == "GET" and path == "/":
+                return httpx.Response(200, text="ok")
+        elif host == "auth.fit.cvut.cz":
+            assert "oauth_state" not in cookie
+            assert "oauth_access_token" not in cookie
+            if request.method == "GET" and path == "/oauth/authorize":
+                if "JSESSIONID=authed" in cookie:
+                    return httpx.Response(
+                        302,
+                        headers={
+                            "Location": f"{ORIGIN}/_oauth/callback?code=ok&state=st1"
+                        },
+                    )
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": "/login.html",
+                        "Set-Cookie": "JSESSIONID=init; Path=/; Secure",
+                    },
+                )
+            if request.method == "GET" and path == "/login.html":
+                assert "JSESSIONID=init" in cookie
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text=(
+                        '<form action="/login.do" method="post">'
+                        '<input type="hidden" name="csrf" value="tok">'
+                        '<input type="text" name="j_username">'
+                        '<input type="password" name="j_password">'
+                        '<button type="submit">Login</button></form>'
+                    ),
+                )
+            if request.method == "POST" and path == "/login.do":
+                assert "JSESSIONID=init" in cookie
+                body = request.content.decode()
+                assert "j_username=alice" in body and "j_password=secret" in body
+                assert "csrf=tok" in body
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": "/oauth/authorize?client_id=c&state=st1",
+                        "Set-Cookie": "JSESSIONID=authed; Path=/; Secure",
+                    },
+                )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        access, refresh = await auth_module.http_login("alice", "secret", client=client)
+    assert access == "acc-123" and refresh == "ref-456"
+
+
+@pytest.mark.asyncio
+async def test_http_login_bad_credentials_mfa_and_invalid_origins():
+    # 1. Bad credentials -> AUTH_FAILED
+    def bad_creds(request):
+        if request.url.path == "/_oauth/login":
+            return httpx.Response(303, headers={"Location": f"{IDP}/login.html"})
+        if request.method == "GET" and request.url.path == "/login.html":
+            return httpx.Response(
+                200,
+                text='<form action="/login.do" method="post"><input name="j_username"><input name="j_password"></form>',
+            )
+        if request.method == "POST" and request.url.path == "/login.do":
+            return httpx.Response(
+                302, headers={"Location": "/login.html?authentication_error=true"}
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_creds)) as client:
+        with pytest.raises(CoursesError, match="AUTH_FAILED"):
+            await auth_module.http_login("alice", "wrong", client=client)
+
+    # 2. MFA / unexpected step on auth.fit.cvut.cz -> InteractiveAuthRequired
+    def mfa_step(request):
+        if request.url.path == "/_oauth/login":
+            return httpx.Response(303, headers={"Location": f"{IDP}/login.html"})
+        if request.method == "GET" and request.url.path == "/login.html":
+            return httpx.Response(
+                200,
+                text='<form action="/login.do" method="post"><input name="j_username"><input name="j_password"></form>',
+            )
+        if request.method == "POST" and request.url.path == "/login.do":
+            return httpx.Response(302, headers={"Location": "/mfa.html"})
+        if request.url.path == "/mfa.html":
+            return httpx.Response(
+                200, text="<form action='/mfa' method='post'><input name='otp'></form>"
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mfa_step)) as client:
+        with pytest.raises(auth_module.InteractiveAuthRequired):
+            await auth_module.http_login("alice", "secret", client=client)
+
+    # 3. Evil redirect or evil form action -> AUTH_FAILED before posting credentials
+    def evil_redirect(request):
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(evil_redirect)
+    ) as client:
+        with pytest.raises(CoursesError, match="AUTH_FAILED"):
+            await auth_module.http_login("alice", "secret", client=client)
+
+    def evil_form(request):
+        if request.url.path == "/_oauth/login":
+            return httpx.Response(303, headers={"Location": f"{IDP}/login.html"})
+        return httpx.Response(
+            200,
+            text='<form action="https://evil.example/steal" method="post"><input name="j_username"><input name="j_password"></form>',
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(evil_form)) as client:
+        with pytest.raises(CoursesError, match="AUTH_FAILED"):
+            await auth_module.http_login("alice", "secret", client=client)
+
+
+@pytest.mark.asyncio
+async def test_in_memory_refresh_respects_renewal_consent(monkeypatch):
+    auth = Authentication({"COURSES_USERNAME": "alice", "COURSES_PASSWORD": "secret"})
+    ctx = context("accept")
+    monkeypatch.setattr(
+        auth_module, "http_login", AsyncMock(return_value=("acc1", "ref1"))
+    )
+    refresh = AsyncMock(return_value=("acc2", "ref2"))
+    monkeypatch.setattr(auth_module, "http_refresh", refresh)
+
+    # Initial sign-in uses http_login and captures refresh_token in memory.
+    await auth.sign_in(ctx, 0, target_url=ROOT + "index.html")
+    assert auth.token == "acc1" and auth.refresh_token == "ref1"
+    ctx.elicit.assert_not_awaited()
+
+    # Later expiry asks renewal consent, then uses http_refresh without re-posting credentials.
+    await auth.sign_in(ctx, 1, target_url=ROOT + "index.html")
+    ctx.elicit.assert_awaited_once()
+    refresh.assert_awaited_once_with("ref1", ROOT + "index.html")
+    assert auth.token == "acc2" and auth.refresh_token == "ref2"
+    assert auth_module.http_login.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_no_playwright_and_optional_browser_fallback(monkeypatch):
+    # Simulate Playwright not installed (ImportError path).
+    monkeypatch.setattr(auth_module, "_load_playwright", lambda: (None, None))
+    monkeypatch.setattr(auth_module, "display_available", lambda: True)
+
+    with pytest.raises(CoursesError, match=r"INTERACTION_REQUIRED.*\.\[browser\]"):
+        await auth_module.browser_login(None, None)
+
+    no_elicit_ctx = SimpleNamespace(
+        session=SimpleNamespace(
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(elicitation=None)
+            )
+        )
+    )
+    with pytest.raises(CoursesError, match=r"INTERACTION_REQUIRED.*\.\[browser\]"):
+        await auth_module.ask_renewal(no_elicit_ctx)
+
+    # InteractiveAuthRequired without Playwright -> actionable INTERACTION_REQUIRED.
+    auth = Authentication({"COURSES_USERNAME": "alice", "COURSES_PASSWORD": "secret"})
+    monkeypatch.setattr(
+        auth_module,
+        "http_login",
+        AsyncMock(side_effect=auth_module.InteractiveAuthRequired("MFA required.")),
+    )
+    with pytest.raises(CoursesError, match=r"INTERACTION_REQUIRED.*\.\[browser\]"):
+        await auth.sign_in(context(), 0)
+
+    # With optional Playwright available -> falls back to browser_login.
+    auth2 = Authentication({"COURSES_USERNAME": "alice", "COURSES_PASSWORD": "secret"})
+    monkeypatch.setattr(auth_module, "_load_playwright", lambda: (object(), Exception))
+    fallback = AsyncMock(return_value=("browser-tok", "browser-ref"))
+    monkeypatch.setattr(auth_module, "browser_login", fallback)
+    await auth2.sign_in(context(), 0)
+    fallback.assert_awaited_once_with("alice", "secret")
+    assert auth2.token == "browser-tok" and auth2.refresh_token == "browser-ref"

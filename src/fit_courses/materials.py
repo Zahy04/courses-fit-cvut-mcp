@@ -12,7 +12,6 @@ from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from markdownify import markdownify
-from playwright.async_api import Error as BrowserError
 
 from .auth import ORIGIN, CoursesError, semesters
 from .http import MAX_FILE, local, within
@@ -354,9 +353,11 @@ class Materials:
         data = await self.catalogue("all")
         if not self.archives or time.monotonic() >= self.archives[0]:
             try:
-                choices = await semesters()
+                choices = await semesters(
+                    data.get("semester"), client=self.portal.client
+                )
                 self.archives = time.monotonic() + 3600, choices
-            except BrowserError:
+            except CoursesError:
                 return {
                     "default": "all",
                     "current_semester": data.get("semester"),

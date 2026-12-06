@@ -9,10 +9,18 @@ From this checkout, with Python 3.11 or later on Linux or macOS, run
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install .
+```
+
+Normal operation — catalogue search, semester discovery, course reading, PDF/text inspection, and FIT sign-in with `COURSES_USERNAME`/`COURSES_PASSWORD` or `COURSES_OAUTH_ACCESS_TOKEN` — runs over pure HTTP without a browser.
+
+Optional browser support (Playwright + Chromium) is only needed for interactive sign-in without stored credentials (or if FIT requires an interactive MFA step) or for a local confirmation dialog in MCP clients that do not support form elicitation:
+
+```sh
+.venv/bin/python -m pip install '.[browser]'
 .venv/bin/playwright install chromium
 ```
 
-An existing `google-chrome` or `chromium` on PATH also works. Browser support is used for semester discovery, login and interactive renewal. Catalogue search, known-semester reads and valid cookie reads use HTTP directly. On a minimal Linux system, Playwright can install Chromium's system dependencies with `playwright install --with-deps chromium`.
+An existing `google-chrome` or `chromium` on PATH also works when the `browser` extra is installed. On a minimal Linux system, Playwright can install Chromium's system dependencies with `playwright install --with-deps chromium`.
 
 ## Connect a client
 
@@ -42,7 +50,7 @@ Use an existing private `.env` or copy [.env.example](.env.example) into a new o
 | Cookie | Sign in to Courses in your browser. In developer tools, select cookies for `https://courses.fit.cvut.cz` and copy just the value of `oauth_access_token` into `COURSES_OAUTH_ACCESS_TOKEN`. This lets the server use your Courses session while you enter your university password only in the browser. |
 | Password | Set `COURSES_USERNAME` and `COURSES_PASSWORD` to let the server sign in through the official FIT login page on the first protected read. This stores your university password as plaintext in your private local file. |
 
-When both are present, the server tries the cookie first. When FIT rejects it, the server asks for permission to sign in again. Approval lasts for this MCP connection. It uses the saved credentials if available or opens FIT login in a separate browser window. A decline lasts until the client restarts the server. Clients with MCP form elicitation show their own consent prompt. The fallback opens a local browser confirmation window. Headless users without an elicitation-capable client can replace the cookie in the private file and restart. Renewed cookies live in process memory. Environment variables override the file. Use the local configuration file or browser for all secret values.
+When both are present, the server tries the cookie first. When FIT rejects it, the server asks for permission to sign in again. Approval lasts for this MCP connection. It uses an in-memory refresh token or saved credentials over HTTP if available, or opens FIT login in a separate browser window when optional `.[browser]` support and a display are available. A decline lasts until the client restarts the server. Clients with MCP form elicitation show their own consent prompt. When `.[browser]` is installed on a desktop session, the fallback opens a local browser confirmation window; otherwise, replace the cookie in the private file and restart. Renewed tokens live only in process memory. Environment variables override the file. Use the local configuration file or browser for all secret values.
 
 ## Use the tools
 
@@ -50,7 +58,7 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 
 | Tool | How to use it |
 |---|---|
-| `list_snapshots` | See published semester choices. `complete: false` indicates that browser-based semester discovery was unavailable. |
+| `list_snapshots` | See published semester choices. `complete: false` indicates that semester discovery was unavailable. |
 | `find_courses` | Search courses (and the built-in `SZZ`/`SFE` state-exam portals) by code or Czech/English name. Use `active`, `language`, `snapshot` and `next_cursor` to filter and paginate. |
 | `list_pages` | Supply an exact course or `SZZ`/`SFE` code and optional title query. Results include breadcrumbs. `complete: false` indicates a bounded or interrupted crawl. |
 | `search_course_content` | Search for a word or phrase inside one course's or `SZZ`/`SFE`'s HTML pages. Results include matching snippets and source URLs. Follow `next_cursor` for more matches. |

@@ -39,6 +39,9 @@ async def test_installed_server(tmp_path):
             assert not result.isError, name
             return result.structuredContent
 
+        snapshots = await call("list_snapshots")
+        assert snapshots["complete"] is True
+        assert "B232" in snapshots["archives"]
         courses = await call("find_courses", query="BI-ML1.21")
         assert courses["results"][0]["code"] == "BI-ML1.21"
         szz = await call("find_courses", query="SZZ")
