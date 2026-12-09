@@ -282,6 +282,7 @@ class Materials:
         self.refs = {}
         self.indexes = {}
         self.page_cache = {}
+        self.found_attachments = {}
         self.attachments = OrderedDict()
         self.attachments_bytes = 0
         self.generation = 0
@@ -290,6 +291,7 @@ class Materials:
         self.refs.clear()
         self.indexes.clear()
         self.page_cache.clear()
+        self.found_attachments.clear()
         self.attachments.clear()
         self.attachments_bytes = 0
 
@@ -456,6 +458,18 @@ class Materials:
         discovered = {root, source}
         fetched = {source}
         page_texts = [(title, source, " ".join(main.get_text(" ", strip=True).split()))]
+        attachments = {}
+
+        def collect(links, page_title, page_url):
+            for link in links:
+                url = urldefrag(link["url"]).url
+                if link["kind"] == "attachment" and url not in attachments:
+                    attachments[url] = {
+                        "title": link["title"],
+                        "url": url,
+                        "filename": unquote(urlsplit(url).path.rsplit("/", 1)[-1]),
+                        "found_on": {"title": page_title, "url": page_url},
+                    }
 
         def enqueue(links, parents):
             for link in links:
@@ -470,6 +484,7 @@ class Materials:
                     queue.append(url)
 
         deadline = time.monotonic() + seconds
+        collect(links + nav, title, source)
         enqueue(nav, [])
         enqueue(links, [title])
         partial = False
@@ -504,9 +519,11 @@ class Materials:
             page_texts.append(
                 (title, source, " ".join(main.get_text(" ", strip=True).split()))
             )
+            collect(links + nav, title, source)
             enqueue(nav, [])
             enqueue(links, row["breadcrumb"])
 
+        self.found_attachments[root] = list(attachments.values())
         return list(rows.values()), page_texts, not (partial or queue)
 
     async def pages(self, code, snapshot, query, cursor, ctx):
@@ -526,6 +543,27 @@ class Materials:
         needle = fold(query)
         matches = [row for row in cache[1] if needle in fold(row["title"])]
         return {"source": root, "complete": cache[2], **batch(matches, cursor, 50)}
+
+    async def list_attachments(self, code, snapshot, query, extension, cursor, ctx):
+        """List attachments linked from the pages that list_pages discovers."""
+        ext = extension.strip().lower().lstrip(".")
+        root = await self.home(snapshot, code)
+        index = await self.pages(code, snapshot, "", 0, ctx)
+        needle = fold(query)
+        matches = [
+            row
+            for row in self.found_attachments.get(root, [])
+            if (needle in fold(row["title"]) or needle in fold(row["filename"]))
+            and (
+                not ext
+                or posixpath.splitext(row["filename"])[1].lower() == "." + ext
+            )
+        ]
+        return {
+            "source": root,
+            "complete": index["complete"],
+            **batch(matches, cursor, 50),
+        }
 
     async def search_content(self, code, snapshot, query, cursor, ctx):
         needle = fold(" ".join(query.split()))

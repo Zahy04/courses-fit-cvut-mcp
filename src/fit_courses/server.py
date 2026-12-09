@@ -72,6 +72,25 @@ class Pages(TypedDict):
     next_cursor: int | None
 
 
+class PageRef(TypedDict):
+    title: str
+    url: str
+
+
+class AttachmentRef(TypedDict):
+    title: str
+    url: str
+    filename: str
+    found_on: PageRef
+
+
+class Attachments(TypedDict):
+    source: str
+    complete: bool
+    results: list[AttachmentRef]
+    next_cursor: int | None
+
+
 class ContentMatch(TypedDict):
     title: str
     url: str
@@ -164,6 +183,20 @@ def create_server(config):
     ) -> Pages:
         """Discover pages and search titles within a course or SZZ/SFE site. Follow next_cursor for more rows."""
         return await materials.pages(code, snapshot, query, cursor, ctx)
+
+    @server.tool(annotations=READ_ONLY_REMOTE)
+    async def list_attachments(
+        code: str,
+        ctx: Context,
+        snapshot: str = "all",
+        query: str = "",
+        extension: str = "",
+        cursor: int = 0,
+    ) -> Attachments:
+        """List files (PDFs, archives, code, ...) linked from a course or SZZ/SFE site, with the page that links each one. Filter by title/filename query or extension (e.g. pdf). Follow next_cursor for more rows; pass a returned url to get_attachment."""
+        return await materials.list_attachments(
+            code, snapshot, query, extension, cursor, ctx
+        )
 
     @server.tool(annotations=READ_ONLY_REMOTE)
     async def search_course_content(

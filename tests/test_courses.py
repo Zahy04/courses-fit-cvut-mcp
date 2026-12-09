@@ -361,6 +361,52 @@ async def test_search_pagination_reuses_crawl_cache():
 
 
 @pytest.mark.asyncio
+async def test_list_attachments_from_crawled_pages():
+    pages = {
+        ROOT: """<nav id="nav"><a href="week/">Week</a><a href="syllabus.pdf">Syllabus</a></nav>
+            <main><h1>Overview</h1><a href="https://example.org/x.pdf">External</a></main>""",
+        ROOT + "week/": """<main><h1>Week 1</h1><a href="slides%201.pdf">Slides</a>
+            <a href="../task.zip">Task</a><a href="../syllabus.pdf#page=2">Again</a></main>""",
+    }
+
+    def respond(request):
+        text = pages.get(str(request.url))
+        if text is None:
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=text)
+
+    portal = Portal(Authentication({}))
+    await portal.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        portal.client = client
+        site = Materials(portal)
+        site.home = AsyncMock(return_value=ROOT)
+        result = await site.list_attachments("BI-DEMO", "B232", "", "", 0, context())
+        assert result["complete"] is True and result["next_cursor"] is None
+        by_url = {row["url"]: row for row in result["results"]}
+        assert set(by_url) == {
+            ROOT + "syllabus.pdf",
+            ROOT + "week/slides%201.pdf",
+            ROOT + "task.zip",
+        }
+        assert by_url[ROOT + "week/slides%201.pdf"] == {
+            "title": "Slides",
+            "url": ROOT + "week/slides%201.pdf",
+            "filename": "slides 1.pdf",
+            "found_on": {"title": "Week 1", "url": ROOT + "week/"},
+        }
+        assert by_url[ROOT + "syllabus.pdf"]["found_on"]["url"] == ROOT
+        pdfs = await site.list_attachments("BI-DEMO", "B232", "", ".PDF", 0, context())
+        assert {r["filename"] for r in pdfs["results"]} == {"syllabus.pdf", "slides 1.pdf"}
+        task = await site.list_attachments("BI-DEMO", "B232", "task", "", 0, context())
+        assert [r["filename"] for r in task["results"]] == ["task.zip"]
+        # Listed attachments are discovered references, so get_attachment accepts them.
+        assert await site.reference(
+            "all", "BI-DEMO", ROOT + "task.zip", "attachment"
+        ) == (ROOT, ROOT + "task.zip")
+
+
+@pytest.mark.asyncio
 async def test_attachment_pdf_cache_text_file_and_image_render():
     writer = PdfWriter()
     for _ in range(3):

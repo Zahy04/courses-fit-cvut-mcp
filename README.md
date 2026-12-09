@@ -61,6 +61,7 @@ Try **“Find BI-ML1.21 and show me its lecture pages”** or **“Find BI-3DT.1
 | `list_snapshots` | See published semester choices. `complete: false` indicates that semester discovery was unavailable. |
 | `find_courses` | Search courses (and the built-in `SZZ`/`SFE` state-exam portals) by code or Czech/English name. Use `active`, `language`, `snapshot` and `next_cursor` to filter and paginate. |
 | `list_pages` | Supply an exact course or `SZZ`/`SFE` code and optional title query. Results include breadcrumbs. `complete: false` indicates a bounded or interrupted crawl. |
+| `list_attachments` | Supply an exact course or `SZZ`/`SFE` code to list files linked from its pages (PDFs, archives, code), each with the page that links it. Filter with `query` (title or filename) and `extension` (e.g. `pdf`). It reuses the `list_pages` crawl, so `complete: false` means some pages were not read. Pass a returned `url` to `get_attachment`. |
 | `search_course_content` | Search for a word or phrase inside one course's or `SZZ`/`SFE`'s HTML pages. Results include matching snippets and source URLs. Follow `next_cursor` for more matches. |
 | `read_page` | Start with the course code, then follow a returned page URL in the same session and snapshot. Supply a heading or text offset for long pages. |
 | `get_attachment` | Supply the course code and a discovered attachment URL. Extracts bounded text for PDFs (up to 30 pages / 16k chars per call, with `image_count`) and text/code/JSON files, or returns metadata for binary files. Continue with `next_page` and `next_offset`. |

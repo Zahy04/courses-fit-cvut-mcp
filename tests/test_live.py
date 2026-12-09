@@ -27,6 +27,7 @@ async def test_installed_server(tmp_path):
             "list_snapshots",
             "find_courses",
             "list_pages",
+            "list_attachments",
             "search_course_content",
             "read_page",
             "get_attachment",
@@ -70,6 +71,10 @@ async def test_installed_server(tmp_path):
         assert any(
             c.type == "image" and c.mimeType == "image/jpeg" for c in img_res.content
         )
+        szz_pdfs = await call("list_attachments", code="SZZ", extension="pdf")
+        assert pdf_url in {row["url"] for row in szz_pdfs["results"]}
+        listed = await call("get_attachment", code="SZZ", url=pdf_url)
+        assert listed["pages"]
         archive = await call("read_page", code="BI-3DT.1", snapshot="B232")
         assert "/@B232/" in archive["source"] and archive["text"]
         if env_file:
